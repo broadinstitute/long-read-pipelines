@@ -1,6 +1,7 @@
 version 1.0
 
 import "ONTPepper.wdl"
+import "../../structs/Structs.wdl"
 
 import "../../tasks/Utility/VariantUtils.wdl"
 import "../../tasks/Utility/Utils.wdl"
@@ -34,6 +35,12 @@ workflow Run {
         Int dv_threads
         Int dv_memory
         String zones = "us-central1-a us-central1-b us-central1-c us-central1-f"
+
+        # all optional; leaving them unset keeps the original behaviour (custom N1 shape, HDD, on-demand)
+        String pmdv_extra_args = ""
+        RuntimeAttr? pepper_runtime_attr_override
+        String? pepper_machine_type          # e.g. "c3d-highcpu-16"; when set, Pepper runs on this predefined type
+        String? pepper_memup_machine_type    # e.g. "c3d-standard-16"; used for memup shards (falls back to pepper_machine_type)
     }
     output {
         File legacy_ont_dvp_g_vcf = MergePEPPERGVCFs.vcf
@@ -57,25 +64,49 @@ workflow Run {
             }
             Boolean memup = all_memup || select_first([memup_for_shard, false])
 
-            call ONTPepper.Pepper {
-                input:
-                    bam           = triplet.right.left,
-                    bai           = triplet.right.right,
-                    ref_fasta     = ref_map['fasta'],
-                    ref_fasta_fai = ref_map['fai'],
-                    model         = model_for_pepper_margin_dv,
-                    phase_and_tag = phase_and_tag,
-                    threads       = dv_threads,
-                    memory        = if (!memup) then dv_memory else 6*dv_threads,
-                    zones         = zones
+            if (!defined(pepper_machine_type)) {
+                call ONTPepper.Pepper {
+                    input:
+                        bam           = triplet.right.left,
+                        bai           = triplet.right.right,
+                        ref_fasta     = ref_map['fasta'],
+                        ref_fasta_fai = ref_map['fai'],
+                        model         = model_for_pepper_margin_dv,
+                        phase_and_tag = phase_and_tag,
+                        pmdv_extra_args = pmdv_extra_args,
+                        threads       = dv_threads,
+                        memory        = if (!memup) then dv_memory else 6*dv_threads,
+                        zones         = zones,
+                        runtime_attr_override = pepper_runtime_attr_override
+                }
             }
+            if (defined(pepper_machine_type)) {
+                String shard_machine_type = if (memup) then select_first([pepper_memup_machine_type, pepper_machine_type])
+                                                       else select_first([pepper_machine_type])
+                call ONTPepper.PepperPredefinedVM {
+                    input:
+                        bam           = triplet.right.left,
+                        bai           = triplet.right.right,
+                        ref_fasta     = ref_map['fasta'],
+                        ref_fasta_fai = ref_map['fai'],
+                        model         = model_for_pepper_margin_dv,
+                        phase_and_tag = phase_and_tag,
+                        pmdv_extra_args = pmdv_extra_args,
+                        machine_type  = shard_machine_type,
+                        zones         = zones,
+                        runtime_attr_override = pepper_runtime_attr_override
+                }
+            }
+            File shard_gvcf = select_first([Pepper.gVCF, PepperPredefinedVM.gVCF])
+            File? shard_phased_vcf     = if (defined(pepper_machine_type)) then PepperPredefinedVM.phasedVCF else Pepper.phasedVCF
+            File? shard_hap_tagged_bam = if (defined(pepper_machine_type)) then PepperPredefinedVM.hap_tagged_bam else Pepper.hap_tagged_bam
         }
     }
 
     String pepper_prefix = prefix + ".PEPPER-Margin-DeepVariant"
 
     call VariantUtils.MergeAndSortVCFs as MergePEPPERGVCFs { input:
-        vcfs     = select_all(Pepper.gVCF),
+        vcfs     = select_all(shard_gvcf),
         prefix   = pepper_prefix + ".g",
         ref_fasta_fai = ref_map['fai'],
         # Right-size: this merge peaked at ~2.2 GiB RAM / ~3 cores on the task's
@@ -87,13 +118,13 @@ workflow Run {
 
     if (phase_and_tag) {
         call VariantUtils.MergeAndSortVCFs as MergePEPPERPhasedVCFs { input:
-            vcfs     = select_all(Pepper.phasedVCF),
+            vcfs     = select_all(shard_phased_vcf),
             prefix   = pepper_prefix + ".phased",
             ref_fasta_fai = ref_map['fai']
         }
 
         call Utils.MergeBams as MergePEPPERHapTaggedBam { input:
-            bams     = select_all(Pepper.hap_tagged_bam),
+            bams     = select_all(shard_hap_tagged_bam),
             prefix   = prefix +  ".MARGIN_PHASED.PEPPER_SNP_MARGIN.haplotagged"
         }
 

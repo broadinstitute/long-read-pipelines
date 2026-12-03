@@ -107,6 +107,15 @@ workflow Work {
         Array[Int] memup_shards
         Boolean all_memup
 
+        # legacy-ONT (PEPPER-Margin-DeepVariant) only; unset = original behaviour
+        String pmdv_extra_args = ""
+        RuntimeAttr? pepper_runtime_attr_override
+        String? pepper_machine_type
+        String? pepper_memup_machine_type
+
+        # set false to skip the full re-sort in ReorderBamHeader when the BAM's @SQ order already matches the reference
+        Boolean reorder_bam_header = true
+
         # DO NOT EVER DEFINE THESE TWO VARIABLES; THEY ARE USED AS A WDL TRICK. THEY SHOULD NEVER BE DEFINED.
         String? dummy_a
         File? dummy_b
@@ -162,12 +171,14 @@ workflow Work {
     ####################################################################################################################################
     # but if custom sharding isn't requested, then per-chr sharding is already done, so no need to redo
     if (defined(ref_bundle.size_balanced_scatter_intervallists_locators)) {
-        call ReorderBamHeader { input: input_bam = bam, fasta_fai = ref_bundle.fai }
+        if (reorder_bam_header) {
+            call ReorderBamHeader { input: input_bam = bam, fasta_fai = ref_bundle.fai }
+        }
 
         call ShardWholeGenome.Split as CustomSplitBamForSmallVar {
             input:
-                bam = ReorderBamHeader.output_bam,
-                bai = ReorderBamHeader.output_bai,
+                bam = select_first([ReorderBamHeader.output_bam, bam]),
+                bai = select_first([ReorderBamHeader.output_bai, bai]),
                 ref_dict = ref_bundle.dict,
                 ref_scatter_interval_list_ids = select_first([ref_bundle.size_balanced_scatter_interval_ids]),
                 ref_scatter_interval_list_locator = select_first([ref_bundle.size_balanced_scatter_intervallists_locators])
@@ -245,7 +256,11 @@ workflow Work {
                 phase_and_tag = phase_and_tag,
                 zones = zones,
                 memup_shards = memup_shards,
-                all_memup = all_memup
+                all_memup = all_memup,
+                pmdv_extra_args = pmdv_extra_args,
+                pepper_runtime_attr_override = pepper_runtime_attr_override,
+                pepper_machine_type = pepper_machine_type,
+                pepper_memup_machine_type = pepper_memup_machine_type
         }
         call FF.FinalizeToFile as FinalizeLegacyGVcf { input: outdir = gcs_variants_out_dir, file = WorkOnLegacyONTdata.legacy_ont_dvp_g_vcf }
         call FF.FinalizeToFile as FinalizeLegacyGTbi { input: outdir = gcs_variants_out_dir, file = WorkOnLegacyONTdata.legacy_ont_dvp_g_tbi }
