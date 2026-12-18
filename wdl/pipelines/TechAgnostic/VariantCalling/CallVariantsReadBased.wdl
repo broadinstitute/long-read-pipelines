@@ -99,6 +99,12 @@ workflow CallVariants {
         # set false to skip ReorderBamHeader's full re-sort when the BAM's @SQ order already matches the reference
         Boolean reorder_bam_header = true
 
+        # PacBio / R10 CPU DeepVariant on a predefined GCE machine type; leaving dv_machine_type unset keeps the original behaviour
+        String? dv_machine_type                       # e.g. "c3d-highcpu-16" (SSD disk, spot by default); dv_threads/dv_memory then unused
+        String? dv_memup_machine_type                 # e.g. "c3d-highmem-16", for dv_memup_shard_ids
+        Array[String] dv_memup_shard_ids = ["1-p", "11-q_17-q"]  # GRCh38 shards that have run out of memory before
+        RuntimeAttr? dv_runtime_attr_override         # docker / disk / preemptible_tries / max_retries for the CPU DV task
+
         # per-shard memory bump for pbsv discover; shard indices match the order of SplitBamByChr's output
         Array[Int] pbsv_discover_memup_shards = []
         Int? pbsv_discover_memup_gb
@@ -167,7 +173,12 @@ workflow CallVariants {
                 pepper_runtime_attr_override = pepper_runtime_attr_override,
                 pepper_machine_type = pepper_machine_type,
                 pepper_memup_machine_type = pepper_memup_machine_type,
-                reorder_bam_header = reorder_bam_header
+                reorder_bam_header = reorder_bam_header,
+
+                dv_machine_type = dv_machine_type,
+                dv_memup_machine_type = dv_memup_machine_type,
+                dv_memup_shard_ids = dv_memup_shard_ids,
+                dv_runtime_attr_override = dv_runtime_attr_override
         }
     }
 

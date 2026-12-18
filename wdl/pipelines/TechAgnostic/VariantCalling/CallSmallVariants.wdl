@@ -116,6 +116,12 @@ workflow Work {
         # set false to skip the full re-sort in ReorderBamHeader when the BAM's @SQ order already matches the reference
         Boolean reorder_bam_header = true
 
+        # PacBio / R10 CPU DeepVariant on a predefined GCE machine type; unset = original behaviour
+        String? dv_machine_type
+        String? dv_memup_machine_type
+        Array[String] dv_memup_shard_ids = ["1-p", "11-q_17-q"]
+        RuntimeAttr? dv_runtime_attr_override
+
         # DO NOT EVER DEFINE THESE TWO VARIABLES; THEY ARE USED AS A WDL TRICK. THEY SHOULD NEVER BE DEFINED.
         String? dummy_a
         File? dummy_b
@@ -208,7 +214,12 @@ workflow Work {
                 dv_threads = dv_threads,
                 dv_memory = dv_memory,
                 use_gpu = use_gpu,
-                zones = zones
+                zones = zones,
+
+                dv_machine_type = dv_machine_type,
+                dv_memup_machine_type = dv_memup_machine_type,
+                dv_memup_shard_ids = dv_memup_shard_ids,
+                dv_runtime_attr_override = dv_runtime_attr_override
         }
         call FF.FinalizeToFile as FinalizeDVgVcf { input: outdir = gcs_variants_out_dir, file = DV.g_vcf }
         call FF.FinalizeToFile as FinalizeDVgTbi { input: outdir = gcs_variants_out_dir, file = DV.g_tbi }
