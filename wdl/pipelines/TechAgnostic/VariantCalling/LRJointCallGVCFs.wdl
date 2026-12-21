@@ -18,6 +18,7 @@ workflow LRJointCallGVCFs {
         drop_nocall_records:  "if true (default), strip FILTER=NoCall records from each input gVCF before joint calling. Required for R9/PEPPER-Margin-DeepVariant (DeepVariant 1.3.0) gVCFs, whose NoCall <*> sites have a one-short PL vector that trips GLnexus' `PL vector length N, expected M` check. Lossless (those records are GT=./., AD=0,0,0; the sample falls back to its reference band)."
         drop_zero_depth_filler_blocks: "if true (default), also drop the stacked zero-depth filler reference blocks from each input gVCF (applies only when drop_nocall_records is true, which runs the cleaning step). Without this, GLnexus emits GQ 1 / DP 0 for every hom-ref genotype in sharded gVCFs. See DropNoCallRecords."
         convert_to_hail_mt:   "if true, also convert the joint-called gVCF to a Hail MatrixTable under the output directory (default false; joint_mt is then empty)."
+        glnexus_machine_type: "optional predefined GCE machine type for the per-contig GLnexus step, e.g. c3d-standard-60 (spot first, then on-demand). Unset (default): the custom N1 shape (64 cores, on-demand), as before. Same glnexus_cli command either way; see GLNexus.CallPredefinedVM."
     }
 
     input {
@@ -32,6 +33,8 @@ workflow LRJointCallGVCFs {
         Boolean drop_nocall_records = true
         Boolean drop_zero_depth_filler_blocks = true
         Boolean convert_to_hail_mt = false
+
+        String? glnexus_machine_type
     }
 
     String outdir = sub(gcs_out_root_dir, "/$", "") + "/JointCallGVCFs/~{prefix}"
@@ -61,7 +64,8 @@ workflow LRJointCallGVCFs {
             gvcfs = jc_gvcfs,
             tbis = jc_tbis,
             dict = ref_map['dict'],
-            prefix = prefix
+            prefix = prefix,
+            call_machine_type = glnexus_machine_type
     }
 
     if (convert_to_hail_mt) {

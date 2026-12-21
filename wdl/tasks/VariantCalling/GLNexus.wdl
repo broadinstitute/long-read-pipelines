@@ -24,6 +24,9 @@ workflow JointCall {
         max_cpus: "maximum number of CPUs to allow"
         prefix:   "output prefix for joined-called BCF and GVCF files"
 
+        call_machine_type: "optional predefined GCE machine type for the per-contig GLnexus step (e.g. c3d-standard-60). When set, CallPredefinedVM (same command as Call) runs on it, spot first; num_cpus/max_cpus are then not used. Unset (default): Call on the custom N1 shape, as before."
+        call_runtime_attr_override: "runtime overrides for CallPredefinedVM (disk_gb, boot_disk_gb, preemptible_tries, max_retries, docker; cpu_cores and mem_gb are ignored)"
+
         runtime_attr_override: "override default runtime attributes"
     }
 
@@ -43,6 +46,9 @@ workflow JointCall {
         Int max_cpus = 64
         String prefix = "out"
 
+        String? call_machine_type
+        RuntimeAttr? call_runtime_attr_override
+
         RuntimeAttr? runtime_attr_override
     }
 
@@ -61,22 +67,42 @@ workflow JointCall {
     scatter (i in range(length(ShardVCFByRanges.sharded_gvcfs[0]))) {
         Array[File] per_contig_gvcfs = transpose(ShardVCFByRanges.sharded_gvcfs)[i]
 
-        call Call {
-            input:
-                gvcfs = per_contig_gvcfs,
+        if (!defined(call_machine_type)) {
+            call Call {
+                input:
+                    gvcfs = per_contig_gvcfs,
 
-                config = config,
-                more_PL = more_PL,
-                squeeze = squeeze,
-                trim_uncalled_alleles = trim_uncalled_alleles,
+                    config = config,
+                    more_PL = more_PL,
+                    squeeze = squeeze,
+                    trim_uncalled_alleles = trim_uncalled_alleles,
 
-                num_cpus = cpus_act,
-                prefix = prefix
+                    num_cpus = cpus_act,
+                    prefix = prefix
+            }
         }
+
+        if (defined(call_machine_type)) {
+            call CallPredefinedVM {
+                input:
+                    gvcfs = per_contig_gvcfs,
+
+                    config = config,
+                    more_PL = more_PL,
+                    squeeze = squeeze,
+                    trim_uncalled_alleles = trim_uncalled_alleles,
+
+                    prefix = prefix,
+                    machine_type = select_first([call_machine_type]),
+                    runtime_attr_override = call_runtime_attr_override
+            }
+        }
+
+        File contig_bcf = select_first([Call.joint_bcf, CallPredefinedVM.joint_bcf])
     }
 
     # Concatenate the contig-sharded joint calls into a single joint callset
-    call ConcatBCFs { input: bcfs = Call.joint_bcf, prefix = prefix }
+    call ConcatBCFs { input: bcfs = contig_bcf, prefix = prefix }
 
     output {
         File joint_gvcf = ConcatBCFs.joint_gvcf
@@ -256,6 +282,80 @@ task Call {
         cpu:                    select_first([runtime_attr.cpu_cores,         default_attr.cpu_cores])
         memory:                 select_first([runtime_attr.mem_gb,            default_attr.mem_gb]) + " GiB"
         disks: "local-disk " +  select_first([runtime_attr.disk_gb,           default_attr.disk_gb]) + " SSD"
+        bootDiskSizeGb:         select_first([runtime_attr.boot_disk_gb,      default_attr.boot_disk_gb])
+        preemptible:            select_first([runtime_attr.preemptible_tries, default_attr.preemptible_tries])
+        maxRetries:             select_first([runtime_attr.max_retries,       default_attr.max_retries])
+        docker:                 select_first([runtime_attr.docker,            default_attr.docker])
+    }
+}
+
+task CallPredefinedVM {
+    meta {
+        description: "Same as Call, but on a predefined GCE machine type (e.g. c3d-standard-60) instead of a custom N1 shape, spot first. Command block must stay identical to Call's."
+    }
+
+    parameter_meta {
+        machine_type: "Predefined GCE machine type, passed to Cromwell's predefinedMachineType; it sets vCPUs and memory, so cpu/memory are not set here. glnexus_cli uses every core it sees. PacBio (2,097 samples) used up to ~150 GiB on 64 cores; c3d-standard-60 has 240 GB."
+        zones: "select which zone (GCP) to run this task"
+        runtime_attr_override: "override the default runtime attributes; cpu_cores and mem_gb are ignored (the machine type sets them)"
+    }
+
+    input {
+        Array[File] gvcfs
+
+        String config = "DeepVariantWGS"
+        Boolean more_PL = false
+        Boolean squeeze = false
+        Boolean trim_uncalled_alleles = false
+
+        String prefix = "out"
+
+        String machine_type
+        String zones = "us-central1-a us-central1-b us-central1-c us-central1-f"
+
+        RuntimeAttr? runtime_attr_override
+    }
+
+    Int disk_size = 1 + 5*ceil(size(gvcfs, "GB"))
+
+    command <<<
+        set -x
+
+        # For guidance on performance settings, see https://github.com/dnanexus-rnd/GLnexus/wiki/Performance
+        ulimit -Sn 65536
+
+        echo ~{gvcfs[0]} | sed 's/.*locus_//' | sed 's/.g.vcf.bgz//' | sed 's/___/\t/g' > range.bed
+
+        glnexus_cli \
+            --config ~{config} \
+            --bed range.bed \
+            ~{if more_PL then "--more-PL" else ""} \
+            ~{if squeeze then "--squeeze" else ""} \
+            ~{if trim_uncalled_alleles then "--trim-uncalled-alleles" else ""} \
+            --list ~{write_lines(gvcfs)} \
+            > ~{prefix}.bcf
+    >>>
+
+    output {
+        File joint_bcf = "~{prefix}.bcf"
+    }
+
+    #########################
+    RuntimeAttr default_attr = object {
+        disk_gb:            disk_size,
+        boot_disk_gb:       10,
+        preemptible_tries:  2,  # spot first: C3D spot is ~0.24x on-demand, and after the spot tries Cromwell
+                                # falls back to on-demand on the same type. GLnexus does not checkpoint, so a
+                                # preempted contig restarts from scratch. Set 0 via the override for on-demand.
+        max_retries:        0,
+        docker:             "ghcr.io/dnanexus-rnd/glnexus:v1.4.1"
+    }
+    RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
+    runtime {
+        predefinedMachineType:  machine_type
+        # SSD: C3D and other newer families cannot attach pd-standard (HDD)
+        disks: "local-disk " +  select_first([runtime_attr.disk_gb,           default_attr.disk_gb]) + " SSD"
+        zones: zones
         bootDiskSizeGb:         select_first([runtime_attr.boot_disk_gb,      default_attr.boot_disk_gb])
         preemptible:            select_first([runtime_attr.preemptible_tries, default_attr.preemptible_tries])
         maxRetries:             select_first([runtime_attr.max_retries,       default_attr.max_retries])
