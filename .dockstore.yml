@@ -201,6 +201,9 @@ workflows:
 - name: SubsetVCFsToSamples
   subclass: wdl
   primaryDescriptorPath: /wdl/pipelines/TechAgnostic/Utility/SubsetVCFsToSamples.wdl
+- name: FilterJointCallCorrected
+  subclass: wdl
+  primaryDescriptorPath: /wdl/pipelines/TechAgnostic/Utility/FilterJointCallCorrected.wdl
 - name: SRWholeGenome_Simplified
   subclass: wdl
   primaryDescriptorPath: /wdl/pipelines/ILMN/VariantCalling/SRWholeGenome_Simplified.wdl
