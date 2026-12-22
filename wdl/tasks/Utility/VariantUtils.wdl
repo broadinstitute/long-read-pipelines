@@ -2144,6 +2144,8 @@ task SubsetVCFToSamples {
         sample_names:      "Samples to keep, as an inline list of names. Mutually exclusive with sample_name_list; exactly one of the two must be given."
         sample_name_list:  "Samples to keep, as a file with one sample name per line. Mutually exclusive with sample_names; exactly one of the two must be given."
         error_if_sample_missing: "When true (default), any requested sample absent from the VCF fails the task (all absent samples listed on stderr). When false, absent samples produce a warning and the task continues, subsetting to the samples that are present."
+        trim_alt_alleles:  "When true, remove ALT alleles not carried by any retained sample (bcftools --trim-alt-alleles). Genotype indices and Number=A/R/G fields are remapped by bcftools. Default false preserves historical behavior."
+        drop_monomorphic_sites: "When true, drop sites with no remaining non-reference allele after subsetting/trimming (bcftools -c 1 second pass). Only meaningful together with trim_alt_alleles. Default false preserves the input site set."
         prefix:            "Base name for the output VCF (default: the input VCF's base name)."
         runtime_attr_override: "Override default runtime attributes."
     }
@@ -2156,6 +2158,9 @@ task SubsetVCFToSamples {
         File? sample_name_list
 
         Boolean error_if_sample_missing = true
+
+        Boolean trim_alt_alleles = false
+        Boolean drop_monomorphic_sites = false
 
         String? prefix
 
@@ -2216,10 +2221,21 @@ task SubsetVCFToSamples {
 
         # Subset to the requested samples, keeping a single multi-sample VCF.
         # In warn-and-continue mode, --force-samples lets bcftools skip absent samples.
-        if [ "${ERROR_IF_SAMPLE_MISSING}" -eq 1 ]; then
-            bcftools view -S "${SAMPLES_FILE}" -Oz -o "~{outbase}.subset.vcf.gz" ~{input_vcf}
+        # With trim_alt_alleles, ALT alleles no retained sample carries are removed
+        # in the same pass (prevents AC=0 "ghost" alleles that make common sites
+        # look multiallelic downstream). With drop_monomorphic_sites, a second
+        # streaming pass removes sites left with no ALT at all (ALT="." stubs).
+        TRIM_ARG="~{true='--trim-alt-alleles' false='' trim_alt_alleles}"
+        FORCE_ARG=""
+        if [ "${ERROR_IF_SAMPLE_MISSING}" -eq 0 ]; then
+            FORCE_ARG="--force-samples"
+        fi
+
+        if [ ~{true="1" false="0" drop_monomorphic_sites} -eq 1 ]; then
+            bcftools view ${FORCE_ARG} ${TRIM_ARG} -S "${SAMPLES_FILE}" -Ou ~{input_vcf} \
+                | bcftools view -c 1 -Oz -o "~{outbase}.subset.vcf.gz"
         else
-            bcftools view --force-samples -S "${SAMPLES_FILE}" -Oz -o "~{outbase}.subset.vcf.gz" ~{input_vcf}
+            bcftools view ${FORCE_ARG} ${TRIM_ARG} -S "${SAMPLES_FILE}" -Oz -o "~{outbase}.subset.vcf.gz" ~{input_vcf}
         fi
         tabix -p vcf "~{outbase}.subset.vcf.gz"
     >>>
@@ -2251,3 +2267,152 @@ task SubsetVCFToSamples {
     }
 }
 
+task FilterJointCallVcf {
+
+    meta {
+        description: "Allele-aware filtering of a joint-called GATK VCF. Replaces site-level biallelic/SNP restriction (which deletes common variants carrying rare co-alleles, e.g. pfcrt K76T) with an allele-level frequency cut on split records, and uses `norm --multi-overlaps .` so samples whose allele is removed (e.g. spanning-deletion carriers) become missing instead of being recoded to reference. Output is strictly biallelic, one row per site, with every common allele retained."
+
+        tool:          "bcftools"
+        tool_version:  "1.21"
+        tool_url:      "https://samtools.github.io/bcftools/"
+        tool_citation: "Danecek P, Bonfield JK, Liddle J, et al. Twelve years of SAMtools and BCFtools. GigaScience. 2021;10(2):giab008."
+
+        author: "Jonn Smith"
+        email:  "jonn@broadinstitute.org"
+
+        outputs: {
+            filtered_vcf:       "Filtered, biallelic-SNP VCF (bgzipped)",
+            filtered_vcf_index: "Tabix index for filtered_vcf (.tbi)"
+        }
+    }
+
+    parameter_meta {
+        vcf:                   "Joint-called per-chromosome VCF to filter (bgzipped; read as a stream, no index required)"
+        ref_fasta:             "Reference FASTA the VCF was called against (used by bcftools norm for left-alignment)"
+        ref_fasta_fai:         "FASTA index (.fai) for ref_fasta"
+        prefix:                "basename for outputs"
+        min_qual:              "Minimum site QUAL; sites below are dropped"
+        min_gq:                "Genotypes with FMT/GQ below this are set to missing (./.)"
+        min_dp:                "Genotypes with FMT/DP below this are set to missing (./.)"
+        max_missing:           "Maximum fraction of missing genotypes per site after masking"
+        min_ac:                "Minimum per-allele AC for an ALT allele to be kept; drops rare co-alleles, never the site"
+        sample_list:           "Optional file of sample IDs (one per line) to subset to BEFORE filtering, so AC/AN/F_MISSING reflect the kept cohort only"
+        extra_args:            "Additional command-line args appended verbatim to the bcftools norm (multiallelic split) invocation"
+        runtime_attr_override: "Override the default runtime attributes"
+    }
+
+    input {
+        File vcf
+        File ref_fasta
+        File ref_fasta_fai
+        String prefix
+
+        Int min_qual = 20
+        Int min_gq = 20
+        Int min_dp = 10
+        Float max_missing = 0.80
+        Int min_ac = 10
+        File? sample_list
+
+        String extra_args = ""
+
+        RuntimeAttr? runtime_attr_override
+    }
+
+    # Streaming pipeline: input is localized once (1x), output is a small
+    # fraction of input. 5x would demand ~750 GB for the largest chromosome;
+    # 2.5x covers localization + output + scratch with margin.
+    Int disk_size = 10 + ceil(2.5 * size(vcf, "GB") + size(ref_fasta, "GB"))
+
+    command <<<
+        set -euxo pipefail
+
+        # ---- Resource detection (required preamble) ----
+        NUM_CPUS=$(grep '^processor' /proc/cpuinfo | tail -n1 | awk '{print $NF+1}')
+        RAM_IN_GB=$(free -g | grep "^Mem" | awk '{print $2}')
+
+        # Reserve 1 GB for OS + container overhead.
+        USABLE_RAM_GB=$((RAM_IN_GB - 1))
+        [[ "${USABLE_RAM_GB}" -lt 1 ]] && USABLE_RAM_GB=1
+
+        # Per-thread RAM (used by samtools sort -m, etc.)
+        MEM_PER_THREAD_GB=$(( USABLE_RAM_GB / NUM_CPUS ))
+        [[ "${MEM_PER_THREAD_GB}" -lt 1 ]] && MEM_PER_THREAD_GB=1
+
+        # Java heap (used by GATK/Picard). Same as USABLE_RAM_GB; alias for clarity.
+        JAVA_MEM_GB=${USABLE_RAM_GB}
+
+        echo "NUM_CPUS=${NUM_CPUS}  RAM_IN_GB=${RAM_IN_GB}  USABLE_RAM_GB=${USABLE_RAM_GB}  MEM_PER_THREAD_GB=${MEM_PER_THREAD_GB}  JAVA_MEM_GB=${JAVA_MEM_GB}"
+        # ---- end preamble ----
+
+        # Optional cohort subset: must run FIRST so AC/AN/F_MISSING below are
+        # computed on the kept samples only.
+        SUBSET_ARGS=()
+        if [[ -n "~{default="" sample_list}" ]]; then
+            SUBSET_ARGS=(-S "~{default="" sample_list}" --force-samples)
+        fi
+
+        # Site level: keep PASS sites with QUAL >= min_qual.
+        bcftools view ${SUBSET_ARGS[@]+"${SUBSET_ARGS[@]}"} -f PASS -i 'QUAL>=~{min_qual}' --threads ${NUM_CPUS} -Ou ~{vcf} \
+            | bcftools annotate -x INFO/HAPCOMP,INFO/HAPDOM -Ou \
+            | bcftools +setGT -Ou -- -t q -n . -i 'FMT/GQ<~{min_gq} | FMT/DP<~{min_dp}' \
+            | bcftools +fill-tags -Ou -- -t AC,AN \
+            | bcftools norm -f ~{ref_fasta} -m -any --multi-overlaps . ~{extra_args} -Ou \
+            | bcftools view -v snps -i 'INFO/AC>=~{min_ac} && F_MISSING<=~{max_missing}' -Ou \
+            | bcftools norm -m +any -Ou \
+            | bcftools view -m2 -M2 --threads ${NUM_CPUS} -Oz -o ~{prefix}.filtered.vcf.gz
+        # Stage notes, in pipe order:
+        #   annotate -x : drop INFO/HAPCOMP and INFO/HAPDOM. GATK emits them
+        #                 with counts violating their Number=A declaration on
+        #                 some multiallelic records (e.g. Pf3D7_07_v3:77104,
+        #                 3 values for 2 ALTs), and `norm -m -any` aborts on
+        #                 such a record. Neither tag is used by any filter
+        #                 here. Deliberately NOT using `norm --force`: any
+        #                 other malformed tag should still fail loudly.
+        #   +setGT      : mask low-confidence genotypes to missing (./.) rather
+        #                 than dropping the site.
+        #   +fill-tags  : setGT does not update INFO; recompute AC/AN from the
+        #                 masked genotypes.
+        #   norm -m -any --multi-overlaps . :
+        #                 split multiallelics to one-ALT-per-row, left-align.
+        #                 --multi-overlaps . makes carriers of a removed allele
+        #                 (e.g. spanning-deletion '*') MISSING at surviving rows
+        #                 instead of fabricated reference calls.
+        #   view -v snps -i AC>=..,F_MISSING<=.. :
+        #                 keep SNP rows only ('*' and indel rows die here);
+        #                 drop rare co-ALLELES by AC, never whole sites;
+        #                 enforce per-site missingness.
+        #   norm -m +any: rejoin surviving alleles; nearly all sites are now
+        #                 genuinely biallelic.
+        #   view -m2 -M2: biallelic gate; after the AC cut it only removes
+        #                 sites with two genuinely common ALT alleles.
+
+        bcftools index -t --threads ${NUM_CPUS} ~{prefix}.filtered.vcf.gz
+    >>>
+
+    output {
+        File filtered_vcf       = "~{prefix}.filtered.vcf.gz"
+        File filtered_vcf_index = "~{prefix}.filtered.vcf.gz.tbi"
+    }
+
+    #########################
+    RuntimeAttr default_attr = object {
+        cpu_cores:          4,
+        mem_gb:             32,
+        disk_gb:            disk_size,
+        boot_disk_gb:       25,
+        preemptible_tries:  1,
+        max_retries:        1,
+        docker:             "staphb/bcftools:1.21"
+    }
+    RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
+    runtime {
+        cpu:                    select_first([runtime_attr.cpu_cores,         default_attr.cpu_cores])
+        memory:                 select_first([runtime_attr.mem_gb,            default_attr.mem_gb]) + " GiB"
+        disks: "local-disk " +  select_first([runtime_attr.disk_gb,           default_attr.disk_gb]) + " SSD"
+        bootDiskSizeGb:         select_first([runtime_attr.boot_disk_gb,      default_attr.boot_disk_gb])
+        preemptible:            select_first([runtime_attr.preemptible_tries, default_attr.preemptible_tries])
+        maxRetries:             select_first([runtime_attr.max_retries,       default_attr.max_retries])
+        docker:                 select_first([runtime_attr.docker,            default_attr.docker])
+    }
+}
